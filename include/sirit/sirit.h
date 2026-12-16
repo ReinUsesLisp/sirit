@@ -40,6 +40,19 @@ struct Id {
     return id.value != 0;
 }
 
+// --- SPIRV-Tools optimization extension (fused backend) ---
+
+enum class OptimizationLevel : std::uint8_t {
+    None = 0,        ///< Re-encode only (fidelity path)
+    Performance = 1, ///< Equivalent to `spirv-opt -O`
+    Size = 2,        ///< Equivalent to `spirv-opt -Os`
+};
+
+struct OptimizationStats {
+    std::size_t ir_words{};     ///< Words produced before optimization
+    std::size_t output_words{}; ///< Words produced after optimization
+};
+
 class Module {
 public:
     explicit Module(std::uint32_t version = spv::Version);
@@ -52,6 +65,17 @@ public:
      * @return A stream of bytes representing a SPIR-V module.
      */
     std::vector<std::uint32_t> Assemble() const;
+
+    /**
+     * Fused backend: rebuilds the module as SPIRV-Tools IR, runs the optimization
+     * pipeline, and encodes the optimized module to SPIR-V.
+     * @param level Optimization level: None only re-encodes (fidelity path),
+     *              Performance mirrors `spirv-opt -O`, Size mirrors `spirv-opt -Os`.
+     * @param out_stats Optional word counters (pre/post optimization).
+     * @return A stream of bytes representing a SPIR-V module.
+     */
+    std::vector<std::uint32_t> AssembleOptimized(OptimizationLevel level = OptimizationLevel::Performance,
+                                                 OptimizationStats* out_stats = nullptr) const;
 
     /// Patches deferred phi nodes calling the passed function on each phi argument
     void PatchDeferredPhi(const std::function<Id(std::size_t index)>& func);

@@ -7,6 +7,7 @@
 #pragma once
 
 #include <bit>
+#include <span>
 #include <cassert>
 #include <concepts>
 #include <cstddef>
@@ -60,6 +61,16 @@ inline void InsertStringView(std::vector<u32>& words, size_t& insert_index,
     }
 }
 
+/// Classification of each emitted word. The fused backend rebuilds SPIRV-Tools IR from these
+/// words, so it must know which words are ids, which are literals and which belong to a string
+/// literal. Header words (opcode, result type, result id) are never operands.
+enum class WordKind : u8 {
+    Header = 0,
+    Id = 1,
+    Literal = 2,
+    String = 3,
+};
+
 class Stream {
     friend Declarations;
 
@@ -91,17 +102,17 @@ public:
 
     Stream& operator<<(spv::Op op) {
         op_index = insert_index;
-        words[insert_index++] = static_cast<u32>(op);
+        PushWord(static_cast<u32>(op), WordKind::Header);
         return *this;
     }
 
     Stream& operator<<(OpId op) {
         op_index = insert_index;
-        words[insert_index++] = static_cast<u32>(op.opcode);
+        PushWord(static_cast<u32>(op.opcode), WordKind::Header);
         if (op.result_type.value != 0) {
-            words[insert_index++] = op.result_type.value;
+            PushWord(op.result_type.value, WordKind::Header);
         }
-        words[insert_index++] = ++*bound;
+        PushWord(++*bound, WordKind::Header);
         return *this;
     }
 
@@ -112,16 +123,19 @@ public:
     }
 
     Stream& operator<<(u32 value) {
-        words[insert_index++] = value;
+        PushWord(value, WordKind::Literal, true);
         return *this;
     }
 
     Stream& operator<<(s32 value) {
-        return *this << static_cast<u32>(value);
+        PushWord(static_cast<u32>(value), WordKind::Literal, true);
+        return *this;
     }
 
     Stream& operator<<(u64 value) {
-        return *this << static_cast<u32>(value) << static_cast<u32>(value >> 32);
+        PushWord(static_cast<u32>(value), WordKind::Literal, true);
+        PushWord(static_cast<u32>(value >> 32), WordKind::Literal, false);
+        return *this;
     }
 
     Stream& operator<<(s64 value) {
@@ -130,13 +144,14 @@ public:
 
     Stream& operator<<(float value) {
 #ifdef __cpp_lib_bit_cast
-        return *this << std::bit_cast<u32>(value);
+        PushWord(std::bit_cast<u32>(value), WordKind::Literal, true);
 #else
         static_assert(sizeof(float) == sizeof(u32));
         u32 int_value;
         std::memcpy(&int_value, &value, sizeof(int_value));
-        return *this << int_value;
+        PushWord(int_value, WordKind::Literal, true);
 #endif
+        return *this;
     }
 
     Stream& operator<<(double value) {
@@ -151,12 +166,14 @@ public:
     }
 
     Stream& operator<<(bool value) {
-        return *this << static_cast<u32>(value ? 1 : 0);
+        PushWord(static_cast<u32>(value ? 1 : 0), WordKind::Literal, true);
+        return *this;
     }
 
     Stream& operator<<(Id value) {
         assert(value.value != 0);
-        return *this << value.value;
+        PushWord(value.value, WordKind::Id, true);
+        return *this;
     }
 
     Stream& operator<<(const Literal& literal) {
@@ -165,7 +182,12 @@ public:
     }
 
     Stream& operator<<(std::string_view string) {
-        InsertStringView(words, insert_index, string);
+        const size_t num_words = WordsInString(string);
+        for (size_t i = 0; i < num_words; ++i) {
+            PushWord(0, WordKind::String, i == 0);
+        }
+        size_t string_index = insert_index - num_words;
+        InsertStringView(words, string_index, string);
         return *this;
     }
 
@@ -195,9 +217,42 @@ public:
         return *this;
     }
 
+    /// Undoes the instruction currently being emitted (used when a declaration is deduplicated).
+    void RollbackInstruction() {
+        while (!operand_starts.empty() && operand_starts.back() >= op_index) {
+            operand_starts.pop_back();
+        }
+        insert_index = op_index;
+    }
+
+    /// Word classification buffer, index aligned with the word buffer.
+    const std::vector<WordKind>& Kinds() const noexcept {
+        return kinds;
+    }
+
+    /// Start index of every logical operand of every instruction, in ascending order.
+    const std::vector<u32>& OperandStarts() const noexcept {
+        return operand_starts;
+    }
+
 private:
+    void PushWord(u32 value, WordKind kind, bool new_operand = false) {
+        if (insert_index >= kinds.size()) {
+            kinds.resize(insert_index + 1);
+            words.resize(insert_index + 1);
+        }
+        kinds[insert_index] = kind;
+        words[insert_index] = value;
+        if (new_operand) {
+            operand_starts.push_back(static_cast<u32>(insert_index));
+        }
+        ++insert_index;
+    }
+
     u32* bound = nullptr;
     std::vector<u32> words;
+    std::vector<WordKind> kinds;
+    std::vector<u32> operand_starts;
     size_t insert_index = 0;
     size_t op_index = 0;
 };
@@ -212,6 +267,10 @@ public:
 
     std::span<const u32> Words() const noexcept {
         return stream.Words();
+    }
+
+    const Stream& GetStream() const noexcept {
+        return stream;
     }
 
     template <typename T>
@@ -241,7 +300,7 @@ public:
             return stream << EndOp{};
         }
         // If the declaration already exists, undo the operation
-        stream.insert_index = stream.op_index;
+        stream.RollbackInstruction();
         --*stream.bound;
 
         return Id{entry->second};
